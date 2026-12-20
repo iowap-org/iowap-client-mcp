@@ -50,6 +50,63 @@ class NodeCliTimeoutError(NodeCliError):
     """node-cli did not finish within the timeout; the process was killed."""
 
 
+class NodeCliToolError(NodeCliError):
+    """node-cli answered with the structured v1 error envelope.
+
+    Carries the contract error code, message and optional HTTP status so
+    tools can build structured results without parsing stderr text.
+    """
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        http_status: int | None = None,
+        hint: str | None = None,
+        exit_code: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.http_status = http_status
+        self.hint = hint
+        self.exit_code = exit_code
+
+
+# Schema version of the iowap-cli --json envelope ({"v", "ok", "data"|"error"}).
+ENVELOPE_VERSION = 1
+
+
+def unwrap_envelope(payload: Any, exit_code: int | None = None) -> Any:
+    """Return the data payload of a v1 JSON envelope; pass legacy output through.
+
+    Output from pre-envelope CLI wheels (raw payload dicts/lists without the
+    ``v``/``ok`` keys) is returned unchanged, so the runner works against old
+    and new node-cli installs. A v1 error envelope raises
+    ``NodeCliToolError`` with the contract error code and HTTP status.
+    """
+    if (
+        isinstance(payload, dict)
+        and payload.get("v") == ENVELOPE_VERSION
+        and "ok" in payload
+        and ("data" in payload or "error" in payload)
+    ):
+        if payload.get("ok") is True:
+            return payload.get("data")
+        error = payload.get("error")
+        if not isinstance(error, dict):
+            error = {"code": "unknown_error", "message": str(error)}
+        raise NodeCliToolError(
+            str(error.get("code") or "unknown_error"),
+            str(error.get("message") or "node-cli reported an error"),
+            http_status=error.get("http_status"),
+            hint=error.get("hint"),
+            exit_code=exit_code,
+        )
+    return payload
+
+
 def _candidates(home: Path) -> tuple[str, ...]:
     """Known install locations probed at call time (mirrors plugin_api).
 
@@ -142,12 +199,13 @@ async def run_node_cli(
             f"{stderr_tail or ' '.join(args)}"
         )
     try:
-        return _parse(stdout)
+        payload = _parse(stdout)
     except ValueError as exc:
         raise NodeCliError(
             f"node-cli produced non-JSON output (exit {rc}): "
             f"{stderr_tail or stdout.strip()[:300]}"
         ) from exc
+    return unwrap_envelope(payload, exit_code=rc)
 
 
 def parse_relay_error(text: str) -> tuple[int, str] | None:
