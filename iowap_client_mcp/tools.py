@@ -29,6 +29,7 @@ from iowap_client_mcp import tracking
 from iowap_client_mcp.envelope import find_first_completed_stage_result
 from iowap_client_mcp.nodecli import (
     NodeCliError,
+    NodeCliToolError,
     parse_relay_error,
     run_node_cli,
     run_node_cli_text,
@@ -42,6 +43,8 @@ __all__ = [
     "artifact_link",
     "capabilities_list",
     "docs",
+    "file_get",
+    "file_send",
     "node_list",
     "register_read_tools",
     "register_write_tools",
@@ -51,7 +54,7 @@ __all__ = [
     "task_submit",
 ]
 READ_TOOLS = ("relay_status", "node_list", "capabilities_list", "docs", "task_list", "artifact_link")
-WRITE_TOOLS = ("task_submit", "task_result", "artifact_download")
+WRITE_TOOLS = ("task_submit", "task_result", "artifact_download", "file_send", "file_get")
 ALL_TOOLS = READ_TOOLS + WRITE_TOOLS
 
 # Node IDs are uppercase alphanumeric tokens (e.g. NODE23A4, AMKJA9AE — NOT
@@ -67,10 +70,15 @@ async def relay_status() -> dict[str, Any]:
     """Relay health: version, mode, node counts, queue depth, task counters.
 
     Unauthenticated probe; works while the local node daemon is down.
-    An unreachable relay returns ``{"ok": false, "error": ...}`` (the CLI's
-    exit-1-with-JSON semantics), which is data, not a tool failure.
+    An unreachable relay returns ``{"ok": false, "error": ...}`` — data,
+    not a tool failure (the CLI answers an unreachable relay with its v1
+    error envelope; the runner turns that into NodeCliToolError, which is
+    mapped back to the data shape here).
     """
-    return await run_node_cli(["server", "health"], timeout=20.0)
+    try:
+        return await run_node_cli(["server", "health"], timeout=20.0)
+    except NodeCliToolError as exc:
+        return {"ok": False, "error": exc.message}
 
 
 async def node_list() -> dict[str, Any]:
@@ -213,9 +221,16 @@ async def task_list(
     try:
         payload = await run_node_cli(args, timeout=30.0)
     except NodeCliError as exc:
-        parsed_error = parse_relay_error(str(exc))
-        if parsed_error is None:  # transport/setup failure — propagate verbatim
-            raise
+        if isinstance(exc, NodeCliToolError):
+            parsed_error = parse_relay_error(exc.message)
+            if parsed_error is None:
+                if exc.http_status is None:
+                    raise
+                parsed_error = (exc.http_status, exc.message)
+        else:
+            parsed_error = parse_relay_error(str(exc))
+            if parsed_error is None:  # transport/setup failure — propagate verbatim
+                raise
         code, message = parsed_error
         if code == 400:
             message += (
@@ -421,6 +436,27 @@ def _relay_error_result(exc: NodeCliError) -> dict[str, Any]:
     classification); without an HTTP status line (transport errors, a bare
     ``HTTP 500:``) both ``detail`` and ``raw`` degrade to the tail itself.
     """
+    if isinstance(exc, NodeCliToolError):
+        raw = exc.message
+        parsed = parse_relay_error(raw)
+        if parsed is None:
+            return {
+                "error": {
+                    "http_status": exc.http_status,
+                    "detail": raw,
+                    "raw": raw,
+                    "code": exc.code,
+                }
+            }
+        code, message = parsed
+        return {
+            "error": {
+                "http_status": exc.http_status or code,
+                "detail": message,
+                "raw": raw,
+                "code": exc.code,
+            }
+        }
     raw = _stderr_tail(exc)
     parsed = parse_relay_error(raw)
     if parsed is None:
@@ -541,10 +577,12 @@ async def task_result(task_id: str) -> dict[str, Any]:
     try:
         payload = await run_node_cli(["task", "result", task_id], timeout=30.0)
     except NodeCliError as exc:
-        # T-274: the legacy 'not found' wording is relay-side, so it is matched
-        # on the stderr tail — the runner's own transport preamble ("node-cli
-        # not found on this host…") reaches the error result, not this branch.
-        if "not found" in _stderr_tail(exc):
+        # v1 envelope: structured not_found code; legacy CLI: match the
+        # relay-side 'not found' wording on the stderr tail (the runner's own
+        # transport preamble never reaches this branch).
+        if (isinstance(exc, NodeCliToolError) and exc.code == "not_found") or (
+            "not found" in _stderr_tail(exc)
+        ):
             return {
                 "task_id": task_id,
                 "status": "not_found",
@@ -608,6 +646,203 @@ async def artifact_download(
     }
 
 
+async def file_send(
+    path: str,
+    capability: str,
+    force_mode: str | None = None,
+    owner_node_id: str | None = None,
+    name: str | None = None,
+    priority: int = 0,
+    source: str | None = None,
+    backup_type: str | None = None,
+    interval: int = 5,
+    wait_seconds: int = 0,
+    session_id: str | None = None,
+) -> dict[str, Any]:
+    """Send a local file to an IOWAP capability via the CLI transfer ladder.
+
+    Thin wrapper over ``iowap-cli --json file send``: the CLI picks the
+    transfer mode (inline / artifact / bridge) from the relay's transfer
+    configuration and the capability's declared ``upload_modes`` — the
+    thresholds live on the relay and are never hard-coded here. Pass
+    ``force_mode`` ("inline" | "artifact" | "bridge") to pin a mode
+    explicitly (it must be in the capability's ``upload_modes``).
+
+    ``capability`` is the receiving capability (see ``capabilities_list``
+    for its ``input_schema``); the file field is derived by the CLI from
+    that schema. ``source``/``backup_type`` apply to ``backup.create``.
+    ``owner_node_id`` must be a node ID (not a name). ``wait_seconds``
+    (capped at 90) polls briefly for the submitted task's completion; long
+    tasks: poll ``task_result(task_id)`` afterwards. The task is merged into
+    the shared tracking store (best-effort). Operator allowlist
+    ``IOWAP_ALLOW_CAPS`` applies. Relay/transport failures return
+    ``{'error': {http_status, detail, raw, code}}`` instead of raising.
+    """
+    file_path = Path(path).expanduser()
+    if not file_path.is_file():
+        raise FileNotFoundError(f"file not found: {file_path}")
+    if not _CAPABILITY_RE.match(capability):
+        raise ValueError(
+            f"invalid capability name {capability!r} (pattern: "
+            "letters/digits with . _ - separators)"
+        )
+    if force_mode is not None and force_mode not in ("inline", "artifact", "bridge"):
+        raise ValueError("force_mode must be one of: inline, artifact, bridge")
+    if owner_node_id and not _NODE_ID_RE.match(owner_node_id):
+        raise ValueError(
+            f"owner_node_id {owner_node_id!r} is not a node ID — use node_list "
+            "(IDs are uppercase alphanumeric tokens like NODE23A4; a node NAME breaks the relay)"
+        )
+    allowed = _allowed_capabilities()
+    if allowed and capability not in allowed:
+        raise ValueError(
+            f"capability {capability!r} not in IOWAP_ALLOW_CAPS allowlist — "
+            f"operator-set allowed capabilities: {sorted(allowed)}"
+        )
+    if backup_type is not None and backup_type not in ("full", "incremental"):
+        raise ValueError("backup_type must be 'full' or 'incremental'")
+
+    argv = ["file", "send", str(file_path), "--cap", capability]
+    if force_mode:
+        argv += ["--force", force_mode]
+    if name:
+        argv += ["--name", name[:120]]
+    if priority:
+        argv += ["--priority", str(int(priority))]
+    if owner_node_id:
+        argv += ["--owner", owner_node_id]
+    if source:
+        argv += ["--source", source]
+    if backup_type:
+        argv += ["--type", backup_type]
+    if interval != 5:
+        argv += ["--interval", str(int(interval))]
+    try:
+        payload = await run_node_cli(argv, timeout=300.0)
+    except NodeCliError as exc:
+        return _relay_error_result(exc)
+
+    submit_payload = payload.get("submit") or {}
+    task_id = submit_payload.get("task_id") or submit_payload.get("id")
+    result: dict[str, Any] = {
+        "status": payload.get("status", "sent"),
+        "mode": payload.get("mode"),
+        "size_bytes": payload.get("size_bytes"),
+        "task_id": task_id,
+        "artifact_id": payload.get("artifact_id"),
+        "storage_ref": payload.get("storage_ref"),
+        "owner_node_id": owner_node_id,
+        "name": name,
+    }
+    result["tracking"] = await _track_task(
+        task_id,
+        capability=capability,
+        name=name,
+        owner=owner_node_id,
+        delegated=bool(owner_node_id),
+        session_id=(session_id or "").strip()[:64] or None,
+    )
+    wait = max(0, min(int(wait_seconds), _WAIT_CAP))
+    if not wait or not task_id:
+        return result
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        await asyncio.sleep(_POLL_INTERVAL)
+        task_state = await task_result(task_id)
+        if task_state.get("status") in ("completed", "failed", "timed_out", "cancelled"):
+            return {
+                **result,
+                "status": task_state.get("status"),
+                "result": task_state.get("result"),
+                "waited_seconds": round(wait - (deadline - time.monotonic()), 1),
+            }
+    return {
+        **result,
+        "status": "pending",
+        "result": None,
+        "waited_seconds": wait,
+        "hint": "still running — poll task_result(task_id)",
+    }
+
+
+async def file_get(
+    ref: str,
+    capability: str,
+    output_path: str | None = None,
+    owner_node_id: str | None = None,
+    name: str | None = None,
+    priority: int = 0,
+    interval: int = 5,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Fetch a file through an IOWAP capability onto this host's disk.
+
+    Thin wrapper over ``iowap-cli --json file get``: ``ref`` is the file
+    reference of the serving capability (``path`` for storage.fetch,
+    ``backup_id`` for backup.restore, ``channel_id`` for
+    storage.download_channel — derived by the CLI from the capability's
+    ``input_schema``). The CLI waits for the task result and writes the
+    bytes (inline payload or bridge stream) to ``output_path``.
+
+    This is a FILE WRITE: an existing target is refused unless
+    ``overwrite: true`` is passed. Relay/transport failures return
+    ``{'error': {http_status, detail, raw, code}}`` instead of raising.
+    """
+    if not _CAPABILITY_RE.match(capability):
+        raise ValueError(
+            f"invalid capability name {capability!r} (pattern: "
+            "letters/digits with . _ - separators)"
+        )
+    if owner_node_id and not _NODE_ID_RE.match(owner_node_id):
+        raise ValueError(
+            f"owner_node_id {owner_node_id!r} is not a node ID — use node_list "
+            "(IDs are uppercase alphanumeric tokens like NODE23A4; a node NAME breaks the relay)"
+        )
+    allowed = _allowed_capabilities()
+    if allowed and capability not in allowed:
+        raise ValueError(
+            f"capability {capability!r} not in IOWAP_ALLOW_CAPS allowlist — "
+            f"operator-set allowed capabilities: {sorted(allowed)}"
+        )
+    target: Path | None = None
+    if output_path:
+        target = Path(output_path).expanduser()
+        if not target.is_absolute():
+            target = Path.home() / target
+        if target.exists() and not overwrite:
+            raise FileExistsError(
+                f"{target} exists — pass overwrite=true to replace the file explicitly"
+            )
+
+    argv = ["file", "get", ref, "--cap", capability]
+    if target is not None:
+        argv += ["--output", str(target)]
+    if name:
+        argv += ["--name", name[:120]]
+    if priority:
+        argv += ["--priority", str(int(priority))]
+    if owner_node_id:
+        argv += ["--owner", owner_node_id]
+    if interval != 5:
+        argv += ["--interval", str(int(interval))]
+    try:
+        payload = await run_node_cli(argv, timeout=300.0)
+    except NodeCliError as exc:
+        return _relay_error_result(exc)
+
+    resolved_str = payload.get("path") or (str(target) if target else "")
+    resolved = Path(resolved_str) if resolved_str else None
+    exists = bool(resolved and resolved.is_file())
+    return {
+        "status": payload.get("status", "downloaded"),
+        "mode": payload.get("mode"),
+        "path": str(resolved) if resolved else None,
+        "size_bytes": payload.get("size_bytes"),
+        "exists": exists,
+        "cli_output": payload,
+    }
+
+
 def register_write_tools(server: Any) -> None:
     """Attach the v1 write toolset to a MCPServer instance."""
     _t: Callable[..., Any] = server.tool
@@ -646,3 +881,29 @@ def register_write_tools(server: Any) -> None:
             "detail, raw}} instead of raising; the target stays untouched."
         ),
     )(artifact_download)
+    _t(
+        name="file_send",
+        description=(
+            "Send a local file to an IOWAP capability (any size). The CLI "
+            "picks the transfer mode (inline / artifact / bridge) from the "
+            "relay's live transfer limits and the capability's upload_modes — "
+            "no hard-coded thresholds; force_mode pins a mode explicitly. "
+            "capability comes from capabilities_list; owner_node_id must be a "
+            "node ID. wait_seconds<=90 polls briefly for the task result; "
+            "long tasks: poll task_result(task_id). Failures return "
+            "{'error': {http_status, detail, raw, code}} instead of raising."
+        ),
+    )(file_send)
+    _t(
+        name="file_get",
+        description=(
+            "Fetch a file through an IOWAP capability onto this host: ref is "
+            "the serving capability's reference (path for storage.fetch, "
+            "backup_id for backup.restore, channel_id for "
+            "storage.download_channel); capability comes from "
+            "capabilities_list. The CLI waits for the result and writes the "
+            "bytes (inline or bridge) to output_path; an existing target is "
+            "refused unless overwrite=true. Failures return {'error': "
+            "{http_status, detail, raw, code}} instead of raising."
+        ),
+    )(file_get)

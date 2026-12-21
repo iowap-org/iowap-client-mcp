@@ -11,9 +11,9 @@ HTTP ``/mcp`` + Bearer auth, formerly T-004 ``--http`` in this file) now
 lives in the sibling package ``iowap-node-mcp``, which imports this
 package as a library instead of duplicating it.
 
-v1 (T-003/T-004/T-235) registers the curated 9-tool set (see tools.py):
+registers the curated 11-tool set (see tools.py):
 read — relay_status, node_list, capabilities_list, docs, task_list, artifact_link
-write — task_submit, task_result, artifact_download
+write — task_submit, task_result, artifact_download, file_send, file_get
 
 The stdio transport binds to the spawning client's stdio pipes
 (unauthenticated-by-transport, no shared secret involved) and never reads
